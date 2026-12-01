@@ -1,384 +1,285 @@
-import { readdirSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
-import { join, basename } from 'node:path';
+// Lightweight offline memory retrieval system for memeval (Node 22, stdlib only).
+const fs = process.getBuiltinModule('node:fs');
 
-interface EventAttrs {
-  scope?: string[];
-  type?: string;
-  canonical_name?: string;
-  aliases?: string[];
-  epistemic_status?: string;
-  pinned?: boolean;
-  superseded_by?: string | null;
-  resolved_at?: string | null;
-  user_edited?: boolean;
-  participants?: string[];
-  speaker?: string;
-}
+const STOP = new Set(
+  'a an the is are was were be been being have has had do does did will would could should may might must shall can to of in on at by for with from as into through about above below between under over against during before after without within along following across behind beyond plus except but up down out off around near and or not no nor so yet both either neither than too very just what which who whom whose when where why how all any each few more most other some such this that these those i me my we our you your he him his she her it its they them their ok okay well basically honestly really actually like ugh tell give want need think thinking know also even still only much many here there then now way make made get got go going see say said let put set take keep try trying mean seems something anything everything nothing someone anyone please thanks'.split(' ')
+);
 
-interface MemEvent {
-  id: string;
-  owner: string;
-  sequence: number;
-  role: string;
-  content: string;
-  session_id?: string;
-  timestamp?: string;
-  time_raw?: string;
-  attributes?: EventAttrs;
-}
+const GENERIC = new Set(
+  'use used using uses pattern patterns setup config configure configured configuration strategy approach handle handling handles structure structured layer system systems service services project work working style mode open new good best right overview summarize summary list option options menu recommendation recommend suggest explain question questions decision decisions preference preferences tool tools stack migration migrate rule rules data code codebase user story instead rather replace replaced next current currently these days backstory sprint unresolved evaluate evaluating report across given catch catches chain rather based write writes wrote written'.split(' ')
+);
 
-interface MemRequest {
-  query?: string;
-  user: string;
-  scope?: string[];
-  budget?: { top_k?: number; max_context_chars?: number; maxBeliefs?: number };
-  query_invocation_id?: string;
-  output_format?: string;
-}
-
-interface CaseInput {
-  events: MemEvent[];
-  request: MemRequest;
-}
-
-const STOP = new Set([
-  'a', 'an', 'the', 'is', 'are', 'was', 'were', 'be', 'been', 'being',
-  'have', 'has', 'had', 'do', 'does', 'did', 'will', 'would', 'could',
-  'should', 'may', 'might', 'must', 'shall', 'can', 'to', 'of', 'in',
-  'on', 'at', 'by', 'for', 'with', 'from', 'as', 'into', 'through',
-  'about', 'above', 'below', 'between', 'under', 'over', 'against',
-  'during', 'before', 'after', 'without', 'within', 'along', 'following',
-  'across', 'behind', 'beyond', 'plus', 'except', 'but', 'up', 'down',
-  'out', 'off', 'around', 'near', 'and', 'or', 'not', 'no', 'nor', 'so',
-  'yet', 'both', 'either', 'neither', 'than', 'too', 'very', 'just',
-  'what', 'which', 'who', 'whom', 'whose', 'when', 'where', 'why', 'how',
-  'all', 'any', 'each', 'few', 'more', 'most', 'other', 'some', 'such',
-  'this', 'that', 'these', 'those', 'i', 'me', 'my', 'we', 'our', 'you',
-  'your', 'he', 'him', 'his', 'she', 'her', 'it', 'its', 'they', 'them',
-  'their', 'ok', 'okay', 'well', 'basically', 'honestly', 'really',
-  'actually', 'like', 'ugh', 'tell', 'give', 'want', 'need', 'think',
-  'thinking', 'know', 'also', 'even', 'still', 'only', 'much', 'many',
-  'here', 'there', 'then', 'now', 'way', 'make', 'made', 'get', 'got',
-  'go', 'going', 'see', 'say', 'said', 'let', 'put', 'set', 'take',
-  'keep', 'try', 'trying', 'mean', 'seems', 'something', 'anything',
-  'everything', 'nothing', 'someone', 'anyone', 'please', 'thanks',
-]);
-
-// Generic framing words that should not trigger retrieval by themselves
-const GENERIC = new Set([
-  'use', 'used', 'using', 'uses', 'pattern', 'patterns', 'setup',
-  'config', 'configure', 'configured', 'configuration', 'strategy',
-  'approach', 'handle', 'handling', 'handles', 'structure', 'structured',
-  'layer', 'system', 'systems', 'service', 'services', 'project', 'work',
-  'working', 'style', 'mode', 'open', 'new', 'good', 'best', 'right',
-  'overview', 'summarize', 'summary', 'list', 'option', 'options',
-  'menu', 'recommendation', 'recommend', 'suggest', 'explain', 'question',
-  'questions', 'decision', 'decisions', 'preference', 'preferences',
-  'tool', 'tools', 'stack', 'migration', 'migrate', 'rule', 'rules',
-  'data', 'code', 'codebase', 'user', 'story', 'instead', 'rather',
-  'replace', 'replaced', 'next', 'current', 'currently', 'these', 'days',
-  'backstory', 'sprint', 'unresolved', 'evaluate', 'evaluating', 'report',
-  'across', 'given', 'catch', 'catches', 'chain', 'rather', 'based',
-  'write', 'writes', 'wrote', 'written',
-]);
-
-// General semantic concept bridges for conversational/retrieval queries
-const CONCEPT_GROUPS: string[][] = [
-  ['live', 'lives', 'living', 'reside', 'resides', 'residing', 'city', 'town', 'hometown', 'residence', 'moved', 'move', 'relocate', 'relocated', 'settled'],
-  ['job', 'occupation', 'profession', 'career', 'employer', 'company', 'hired', 'role'],
-  ['hobby', 'hobbies', 'pastime', 'leisure'],
-  ['pet', 'pets', 'dog', 'cat', 'puppy', 'kitten'],
-  ['birthday', 'born', 'birth', 'age'],
-  ['allergy', 'allergic', 'allergies', 'diet', 'dietary'],
-  ['trip', 'vacation', 'travel', 'flight', 'flew', 'fly', 'visited'],
-  ['depend', 'depends', 'dependency', 'dependencies', 'require', 'requires'],
-  ['fail', 'fails', 'failure', 'failing', 'error', 'errors', 'exception', 'exceptions'],
-  ['deploy', 'deploys', 'deployment', 'deployments', 'release', 'rollout', 'rolling'],
-  ['test', 'tests', 'testing', 'spec', 'specs', 'unit'],
-  ['lint', 'linting', 'linter', 'formatter', 'formatting'],
-  ['auth', 'authentication', 'authorize', 'authorization', 'login', 'session'],
-  ['db', 'database', 'databases', 'storage', 'store'],
+const CONCEPTS = [
+  'live lives living reside resides residing city town hometown residence moved move relocate relocated settled',
+  'job occupation profession career employer company hired role',
+  'hobby hobbies pastime leisure',
+  'pet pets dog cat puppy kitten',
+  'birthday born birth age',
+  'allergy allergic allergies diet dietary',
+  'trip vacation travel flight flew fly visited',
+  'depend depends dependency dependencies require requires',
+  'fail fails failure failing error errors exception exceptions',
+  'deploy deploys deployment deployments release rollout rolling',
+  'test tests testing spec specs unit',
+  'lint linting linter formatter formatting',
+  'auth authentication authorize authorization login session',
+  'db database databases storage store',
 ];
 
-const WORD_TO_CONCEPTS = new Map<string, number[]>();
-for (let i = 0; i < CONCEPT_GROUPS.length; i++) {
-  for (const w of CONCEPT_GROUPS[i]) {
-    const arr = WORD_TO_CONCEPTS.get(w) ?? [];
-    arr.push(i);
-    WORD_TO_CONCEPTS.set(w, arr);
+const WORD_CONCEPT = new Map();
+for (let i = 0; i < CONCEPTS.length; i++) {
+  for (const w of CONCEPTS[i].split(' ')) {
+    let list = WORD_CONCEPT.get(w);
+    if (!list) WORD_CONCEPT.set(w, (list = []));
+    list.push(i);
   }
 }
 
-function stem(w: string): string {
-  if (w.length <= 4) return w;
-  if (w.endsWith('ies') && w.length > 5) return w.slice(0, -3) + 'y';
-  if (w.endsWith('ing') && w.length > 6) return w.slice(0, -3);
-  if (w.endsWith('ed') && w.length > 5) return w.slice(0, -2);
-  if ((w.endsWith('ches') || w.endsWith('shes') || w.endsWith('xes') || w.endsWith('zes') || w.endsWith('sses')) && w.length > 5) {
+function stem(w) {
+  const n = w.length;
+  if (n <= 4) return w;
+  if (n > 5 && w.endsWith('ies')) return w.slice(0, -3) + 'y';
+  if (n > 6 && w.endsWith('ing')) return w.slice(0, -3);
+  if (n > 5 && w.endsWith('ed')) return w.slice(0, -2);
+  if (n > 5 && (w.endsWith('ches') || w.endsWith('shes') || w.endsWith('xes') || w.endsWith('zes') || w.endsWith('sses'))) {
     return w.slice(0, -2);
   }
-  if (w.endsWith('s') && !w.endsWith('ss') && w.length > 4) return w.slice(0, -1);
+  if (!w.endsWith('ss') && w.endsWith('s')) return w.slice(0, -1);
   return w;
 }
 
-function tokenize(text: string): string[] {
-  if (!text) return [];
-  const raw = text.match(/[A-Za-z0-9]+/g) ?? [];
-  return raw.map((tok) => tok.toLowerCase());
+function tokenize(s) {
+  if (!s) return [];
+  const m = s.toLowerCase().match(/[a-z0-9]+/g);
+  return m ?? [];
 }
 
-function squashDupes(w: string): string {
+function squash(w) {
   return w.replace(/(.)\1+/g, '$1');
 }
 
-function hasDigit(w: string): boolean {
-  return /\d/.test(w);
+function eqFrom(a, ia, b, ib) {
+  const rem = a.length - ia;
+  if (rem !== b.length - ib) return false;
+  for (let k = 0; k < rem; k++) {
+    if (a.charCodeAt(ia + k) !== b.charCodeAt(ib + k)) return false;
+  }
+  return true;
 }
 
-// Optimal string alignment (Damerau-Levenshtein) distance with early cutoff
-function damerauLevenshtein(a: string, b: string, maxDist: number): number {
+// Allocation-free Damerau-Levenshtein <= 1 check
+function dlLeq1(a, b) {
   const la = a.length;
   const lb = b.length;
-  if (Math.abs(la - lb) > maxDist) return maxDist + 1;
-  const dp: number[][] = Array.from({ length: la + 1 }, () => new Array(lb + 1).fill(0));
-  for (let i = 0; i <= la; i++) dp[i][0] = i;
-  for (let j = 0; j <= lb; j++) dp[0][j] = j;
-  for (let i = 1; i <= la; i++) {
-    let rowMin = maxDist + 1;
-    for (let j = 1; j <= lb; j++) {
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      let val = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
-      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
-        val = Math.min(val, dp[i - 2][j - 2] + 1);
-      }
-      dp[i][j] = val;
-      if (val < rowMin) rowMin = val;
-    }
-    if (rowMin > maxDist && i < la) {
-      // cannot early-exit safely because transposition could reduce? No, monotonic except +/-1
-    }
+  const diff = la - lb;
+  if (diff > 1 || diff < -1) return false;
+  const minL = la < lb ? la : lb;
+  let i = 0;
+  while (i < minL && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+  if (i === minL) return true;
+  if (diff === 0) {
+    if (eqFrom(a, i + 1, b, i + 1)) return true;
+    return i + 1 < la && a.charCodeAt(i) === b.charCodeAt(i + 1) && a.charCodeAt(i + 1) === b.charCodeAt(i) && eqFrom(a, i + 2, b, i + 2);
   }
-  return dp[la][lb];
+  return diff === 1 ? eqFrom(a, i + 1, b, i) : eqFrom(a, i, b, i + 1);
 }
 
-function fuzzyMatch(q: string, t: string): number {
+function fuzzyMatch(q, qs, qsq, qDigit, t) {
   if (q === t) return 1.0;
-  const sq = stem(q);
-  const st = stem(t);
-  if (sq === st && sq.length >= 3) return 0.95;
-
-  // Never fuzzy-match tokens containing digits (e.g. k8s vs k9s, v1 vs v2)
-  if (hasDigit(q) || hasDigit(t)) return 0;
-
-  // Double-letter collapse (e.g. eror <-> error, reedis <-> redis, moongoose <-> mongoose)
-  if (q.length >= 4 && t.length >= 4 && q[0] === t[0] && q[q.length - 1] === t[t.length - 1]) {
-    if (squashDupes(q) === squashDupes(t)) return 0.88;
+  const ts = stem(t);
+  if (qs === ts && qs.length >= 3) return 0.95;
+  if (qDigit || /\d/.test(t)) return 0;
+  const ql = q.length;
+  const tl = t.length;
+  if (ql >= 4 && tl >= 4 && q.charCodeAt(0) === t.charCodeAt(0) && q.charCodeAt(ql - 1) === t.charCodeAt(tl - 1)) {
+    if (qsq === squash(t)) return 0.88;
   }
-
-  // Strict Damerau-Levenshtein (distance 1) for longer words with same initial character
-  const maxLen = Math.max(q.length, t.length);
-  if (maxLen >= 6 && q[0] === t[0] && Math.abs(q.length - t.length) <= 1) {
-    const d = damerauLevenshtein(q, t, 1);
-    if (d <= 1) return 0.85;
-  }
+  if ((ql >= 6 || tl >= 6) && q.charCodeAt(0) === t.charCodeAt(0) && dlLeq1(q, t)) return 0.85;
   return 0;
 }
 
-function isInScope(attrs: EventAttrs, reqScope: string[]): boolean {
+function isInDomain(attrs, reqScope) {
   const sc = attrs.scope;
   if (!sc || sc.length === 0) return true;
   if (sc.includes('user:universal')) return false;
-  if (!reqScope || reqScope.length === 0) return true;
-  return sc.some((s) => reqScope.includes(s));
+  if (reqScope.length === 0) return true;
+  for (let i = 0; i < sc.length; i++) {
+    if (reqScope.includes(sc[i])) return true;
+  }
+  return false;
 }
 
-function isEligible(ev: MemEvent, req: MemRequest): boolean {
-  if (ev.owner !== req.user) return false;
-  const a = ev.attributes ?? {};
+function isEligible(ev, reqScope) {
+  const a = ev.attributes;
+  if (!a) return true;
   const es = a.epistemic_status;
   if (es === 'superseded' || es === 'archived' || es === 'retracted' || es === 'invalidated') return false;
-  if (a.superseded_by) return false;
-  if (a.resolved_at) return false;
-  if (a.type === 'open_question') return false;
-  if (a.pinned === true) return false;
-  return isInScope(a, req.scope ?? []);
+  if (a.superseded_by || a.resolved_at || a.type === 'open_question' || a.pinned === true) return false;
+  return isInDomain(a, reqScope);
 }
 
-function isInDomainAnyStatus(ev: MemEvent, req: MemRequest): boolean {
-  if (ev.owner !== req.user) return false;
-  const a = ev.attributes ?? {};
-  const sc = a.scope;
-  if (!sc || sc.length === 0) return true;
-  if (sc.includes('user:universal')) return false;
-  const rsc = req.scope ?? [];
-  if (rsc.length === 0) return true;
-  return sc.some((s) => rsc.includes(s));
-}
-
-interface IndexedEvent {
-  ev: MemEvent;
-  eligible: boolean;
-  inDomain: boolean;
-  cnTokens: string[];
-  aliasPhrases: string[];
-  aliasTokens: string[];
-  contentTokens: string[];
-  allSpecificTokens: Set<string>;
-}
-
-function buildIndex(ev: MemEvent, req: MemRequest): IndexedEvent {
-  const a = ev.attributes ?? {};
-  const cnTokens = tokenize((a.canonical_name ?? '').replace(/_/g, ' '));
-  const aliasPhrases = (a.aliases ?? []).map((x) => x.toLowerCase().trim()).filter(Boolean);
-  const aliasTokens: string[] = [];
-  for (const ph of aliasPhrases) {
-    for (const t of tokenize(ph)) aliasTokens.push(t);
-  }
-  const contentTokens = tokenize(ev.content);
-  const allSpecificTokens = new Set<string>();
-  for (const t of [...cnTokens, ...aliasTokens, ...contentTokens]) {
-    if (!STOP.has(t)) allSpecificTokens.add(t);
-  }
-  return {
-    ev,
-    eligible: isEligible(ev, req),
-    inDomain: isInDomainAnyStatus(ev, req),
-    cnTokens,
-    aliasPhrases,
-    aliasTokens,
-    contentTokens,
-    allSpecificTokens,
-  };
-}
-
-function solve(input: CaseInput): string[] {
+function solve(input) {
   const req = input.request;
   const query = (req.query ?? '').trim();
   if (!query) return [];
 
-  const topK = req.budget?.top_k ?? 10;
-  const userEvents = input.events.filter((e) => e.owner === req.user);
+  const allEvents = input.events;
+  const userEvents = [];
+  for (let i = 0; i < allEvents.length; i++) {
+    if (allEvents[i].owner === req.user) userEvents.push(allEvents[i]);
+  }
   if (userEvents.length === 0) return [];
 
   const reqScope = req.scope ?? [];
+  const topK = req.budget?.top_k ?? 10;
 
-  // Respect maxBeliefs budget when pinned beliefs already consume all belief slots
   if (typeof req.budget?.maxBeliefs === 'number') {
-    const pinnedActiveCount = userEvents.filter((e) => {
-      const a = e.attributes ?? {};
-      if (a.pinned !== true) return false;
-      if (a.epistemic_status === 'superseded' || a.epistemic_status === 'archived') return false;
-      if (a.superseded_by || a.resolved_at || a.type === 'open_question') return false;
-      const sc = a.scope ?? [];
-      if (sc.length === 0 || sc.includes('user:universal') || reqScope.length === 0) return true;
-      return sc.some((s) => reqScope.includes(s));
-    }).length;
-    if (req.budget.maxBeliefs <= pinnedActiveCount) return [];
+    let pinnedActive = 0;
+    for (let i = 0; i < userEvents.length; i++) {
+      const a = userEvents[i].attributes;
+      if (!a || a.pinned !== true) continue;
+      if (a.epistemic_status === 'superseded' || a.epistemic_status === 'archived') continue;
+      if (a.superseded_by || a.resolved_at || a.type === 'open_question') continue;
+      const sc = a.scope;
+      if (!sc || sc.length === 0 || sc.includes('user:universal') || reqScope.length === 0 || sc.some((s) => reqScope.includes(s))) {
+        pinnedActive++;
+      }
+    }
+    if (req.budget.maxBeliefs <= pinnedActive) return [];
   }
 
-  const byId = new Map<string, MemEvent>();
-  for (const e of userEvents) byId.set(e.id, e);
+  const rawQ = tokenize(query);
+  const qToks = [];
+  const qSeen = new Set();
+  for (let i = 0; i < rawQ.length; i++) {
+    const t = rawQ[i];
+    if (t.length > 1 && !STOP.has(t) && !qSeen.has(t)) {
+      qSeen.add(t);
+      qToks.push(t);
+    }
+  }
+  if (qToks.length === 0) return [];
 
-  const indexed = userEvents.map((e) => buildIndex(e, req));
-  const idxById = new Map<string, IndexedEvent>();
-  for (const it of indexed) idxById.set(it.ev.id, it);
+  const qMeta = qToks.map((q) => {
+    const qs = stem(q);
+    return {
+      q,
+      qs,
+      qsq: squash(q),
+      hasDigit: /\d/.test(q),
+      isGen: GENERIC.has(q),
+      concepts: WORD_CONCEPT.get(q) ?? WORD_CONCEPT.get(qs) ?? null,
+    };
+  });
 
-  // Resolve terminal successor for superseded events
-  const terminalOf = new Map<string, IndexedEvent | null>();
-  for (const it of indexed) {
-    const a = it.ev.attributes ?? {};
-    if (a.epistemic_status === 'superseded' || a.superseded_by) {
-      let cur: MemEvent | undefined = it.ev;
-      const seen = new Set<string>();
+  const paddedQuery = ' ' + query.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim() + ' ';
+
+  const nEvents = userEvents.length;
+  const byId = new Map();
+  const idxById = new Map();
+  const df = new Map();
+  const indexed = new Array(nEvents);
+
+  for (let i = 0; i < nEvents; i++) {
+    const ev = userEvents[i];
+    byId.set(ev.id, ev);
+    const a = ev.attributes ?? {};
+    const cn = tokenize((a.canonical_name ?? '').replace(/_/g, ' ')).filter((t) => !STOP.has(t));
+    const aliasPhrases = [];
+    const al = [];
+    const singleAl = [];
+    if (a.aliases) {
+      for (let j = 0; j < a.aliases.length; j++) {
+        const norm = a.aliases[j].toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+        if (norm.length >= 2) aliasPhrases.push(norm);
+        const toks = norm ? norm.split(' ').filter((t) => !STOP.has(t)) : [];
+        if (toks.length === 1) singleAl.push(toks[0]);
+        for (let k = 0; k < toks.length; k++) al.push(toks[k]);
+      }
+    }
+    const ct = tokenize(ev.content).filter((t) => !STOP.has(t));
+
+    const uniq = new Set([...cn, ...al, ...ct]);
+    for (const t of uniq) df.set(t, (df.get(t) ?? 0) + 1);
+
+    const item = {
+      ev,
+      eligible: isEligible(ev, reqScope),
+      inDomain: isInDomain(a, reqScope),
+      cn: Array.from(new Set(cn)),
+      aliasPhrases,
+      al: Array.from(new Set(al)),
+      singleAl: Array.from(new Set(singleAl)),
+      ct: Array.from(new Set(ct)),
+      hasParts: !!(a.participants && a.participants.length > 0),
+    };
+    indexed[i] = item;
+    idxById.set(ev.id, item);
+  }
+
+  const terminalOf = new Map();
+  for (let i = 0; i < nEvents; i++) {
+    const it = indexed[i];
+    const a = it.ev.attributes;
+    if (a && (a.epistemic_status === 'superseded' || a.superseded_by)) {
+      let cur = it.ev;
+      const seen = new Set();
       while (cur && cur.attributes?.superseded_by && !seen.has(cur.id)) {
         seen.add(cur.id);
         cur = byId.get(cur.attributes.superseded_by);
       }
-      if (cur && cur.id !== it.ev.id) {
-        const termIdx = idxById.get(cur.id) ?? null;
-        terminalOf.set(it.ev.id, termIdx);
-      } else {
-        terminalOf.set(it.ev.id, null);
-      }
+      terminalOf.set(it.ev.id, cur && cur.id !== it.ev.id ? idxById.get(cur.id) ?? null : null);
     }
   }
 
-  // Compute IDF over user events for specific tokens
-  const df = new Map<string, number>();
-  for (const it of indexed) {
-    for (const t of it.allSpecificTokens) {
-      df.set(t, (df.get(t) ?? 0) + 1);
-    }
-  }
-  const N = userEvents.length;
-  const idf = (t: string): number => {
-    const d = df.get(t) ?? 0;
-    return Math.log(1 + (N - d + 0.5) / (d + 0.5)) + 0.5;
-  };
+  const qIdf = qMeta.map((m) => {
+    if (m.isGen) return 0.25;
+    const d = df.get(m.q) ?? 0;
+    return Math.log(1 + (nEvents - d + 0.5) / (d + 0.5)) + 0.5;
+  });
 
-  const rawQueryTokens = tokenize(query);
-  const queryLower = query.toLowerCase();
-  const specificQueryTokens = Array.from(new Set(rawQueryTokens.filter((t) => !STOP.has(t) && t.length > 1)));
-  if (specificQueryTokens.length === 0) return [];
-
-  // Build concept set from query tokens
-  const queryConcepts = new Set<number>();
-  for (const qt of specificQueryTokens) {
-    for (const c of WORD_TO_CONCEPTS.get(qt) ?? []) queryConcepts.add(c);
-    for (const c of WORD_TO_CONCEPTS.get(stem(qt)) ?? []) queryConcepts.add(c);
-  }
-
-  // Score an IndexedEvent
-  interface MatchDetail {
-    score: number;
-    strongAnchor: boolean; // matched canonical_name or whole alias phrase or >=2 specific tokens
-    specificHits: number;
-  }
-
-  function scoreEvent(it: IndexedEvent): MatchDetail {
+  function scoreItem(it) {
     let score = 0;
     let strongAnchor = false;
     let specificHits = 0;
 
-    // Whole alias phrase match (or all non-stop tokens of a 1-token alias)
-    for (const ph of it.aliasPhrases) {
-      if (ph.length >= 2) {
-        const escaped = ph.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        if (new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i').test(queryLower)) {
-          const phToks = tokenize(ph).filter((t) => !STOP.has(t));
-          const bonus = phToks.some((t) => !GENERIC.has(t)) ? 4.5 : 1.5;
-          score += bonus;
-          if (phToks.some((t) => !GENERIC.has(t))) {
-            strongAnchor = true;
-            specificHits += 1;
-          }
+    for (let i = 0; i < it.aliasPhrases.length; i++) {
+      const ph = it.aliasPhrases[i];
+      if (paddedQuery.includes(' ' + ph + ' ')) {
+        const hasSpec = ph.split(' ').some((t) => !STOP.has(t) && !GENERIC.has(t));
+        score += hasSpec ? 4.5 : 1.5;
+        if (hasSpec) {
+          strongAnchor = true;
+          specificHits++;
         }
       }
     }
 
-    const cnSet = it.cnTokens.filter((t) => !STOP.has(t));
-    const alSet = it.aliasTokens.filter((t) => !STOP.has(t));
-    const ctSet = it.contentTokens.filter((t) => !STOP.has(t));
-    const singleWordAliases = it.aliasPhrases
-      .map((ph) => tokenize(ph).filter((t) => !STOP.has(t)))
-      .filter((toks) => toks.length === 1)
-      .map((toks) => toks[0]);
-
-    // Check canonical_name match
     let cnHits = 0;
-    for (const qt of specificQueryTokens) {
+    for (let i = 0; i < qMeta.length; i++) {
+      const { q, qs, qsq, hasDigit, isGen, concepts } = qMeta[i];
+      const wIdf = qIdf[i];
       let bestCn = 0;
       let bestAl = 0;
       let bestSingleAl = 0;
       let bestCt = 0;
 
-      for (const t of cnSet) bestCn = Math.max(bestCn, fuzzyMatch(qt, t));
-      for (const t of alSet) bestAl = Math.max(bestAl, fuzzyMatch(qt, t));
-      for (const t of singleWordAliases) bestSingleAl = Math.max(bestSingleAl, fuzzyMatch(qt, t));
-      for (const t of ctSet) bestCt = Math.max(bestCt, fuzzyMatch(qt, t));
-
-      const isGen = GENERIC.has(qt);
-      const wIdf = isGen ? 0.25 : idf(qt);
+      for (let j = 0; j < it.cn.length; j++) {
+        const s = fuzzyMatch(q, qs, qsq, hasDigit, it.cn[j]);
+        if (s > bestCn) bestCn = s;
+      }
+      for (let j = 0; j < it.al.length; j++) {
+        const s = fuzzyMatch(q, qs, qsq, hasDigit, it.al[j]);
+        if (s > bestAl) bestAl = s;
+      }
+      for (let j = 0; j < it.singleAl.length; j++) {
+        const s = fuzzyMatch(q, qs, qsq, hasDigit, it.singleAl[j]);
+        if (s > bestSingleAl) bestSingleAl = s;
+      }
+      for (let j = 0; j < it.ct.length; j++) {
+        const s = fuzzyMatch(q, qs, qsq, hasDigit, it.ct[j]);
+        if (s > bestCt) bestCt = s;
+      }
 
       if (bestCn > 0) {
         score += bestCn * 3.0 * wIdf;
@@ -402,22 +303,23 @@ function solve(input: CaseInput): string[] {
         if (!isGen) specificHits++;
       }
 
-      // Concept group bridge (for conversational events or indirect phrasing)
-      if (bestCn === 0 && bestAl === 0 && bestCt === 0 && !isGen) {
-        const qC = WORD_TO_CONCEPTS.get(qt) ?? WORD_TO_CONCEPTS.get(stem(qt)) ?? [];
-        if (qC.length > 0) {
-          let conceptHit = false;
-          for (const t of ctSet) {
-            const tC = WORD_TO_CONCEPTS.get(t) ?? WORD_TO_CONCEPTS.get(stem(t)) ?? [];
-            if (qC.some((c) => tC.includes(c))) {
-              conceptHit = true;
-              break;
+      if (bestCn === 0 && bestAl === 0 && bestCt === 0 && !isGen && concepts) {
+        let hit = false;
+        for (let j = 0; j < it.ct.length && !hit; j++) {
+          const t = it.ct[j];
+          const tc = WORD_CONCEPT.get(t) ?? WORD_CONCEPT.get(stem(t));
+          if (tc) {
+            for (let k = 0; k < concepts.length; k++) {
+              if (tc.includes(concepts[k])) {
+                hit = true;
+                break;
+              }
             }
           }
-          if (conceptHit) {
-            score += 1.2;
-            specificHits++;
-          }
+        }
+        if (hit) {
+          score += 1.2;
+          specificHits++;
         }
       }
     }
@@ -426,43 +328,35 @@ function solve(input: CaseInput): string[] {
     return { score, strongAnchor, specificHits };
   }
 
-  // First evaluate all in-domain events (both eligible and ineligible)
-  const scores = new Map<string, MatchDetail>();
-  const primaryIneligTokens = new Set<string>();
+  const scores = new Map();
   let bestIneligDomainScore = 0;
 
-  for (const it of indexed) {
-    const det = scoreEvent(it);
+  for (let i = 0; i < nEvents; i++) {
+    const it = indexed[i];
+    const det = scoreItem(it);
     scores.set(it.ev.id, det);
     if (!it.eligible && it.inDomain) {
-      // Check if this event's terminal successor is eligible; if so, it's NOT blocking!
       const term = terminalOf.get(it.ev.id);
       if (!term || !term.eligible) {
         if (det.score > bestIneligDomainScore) bestIneligDomainScore = det.score;
-        if (det.strongAnchor) {
-          for (const t of it.cnTokens) {
-            if (!STOP.has(t) && !GENERIC.has(t)) primaryIneligTokens.add(t);
-          }
-        }
       }
     }
   }
 
-  // Propagate scores from superseded events to their eligible terminal successor
-  const eligibleScores = new Map<string, MatchDetail>();
-  for (const it of indexed) {
-    if (it.eligible) {
-      eligibleScores.set(it.ev.id, { ...scores.get(it.ev.id)! });
-    }
+  const eligScores = new Map();
+  for (let i = 0; i < nEvents; i++) {
+    const it = indexed[i];
+    if (it.eligible) eligScores.set(it.ev.id, { ...scores.get(it.ev.id) });
   }
-  for (const it of indexed) {
+  for (let i = 0; i < nEvents; i++) {
+    const it = indexed[i];
     if (!it.eligible) {
       const term = terminalOf.get(it.ev.id);
       if (term && term.eligible) {
-        const src = scores.get(it.ev.id)!;
+        const src = scores.get(it.ev.id);
         if (src.score > 0) {
-          const cur = eligibleScores.get(term.ev.id)!;
-          eligibleScores.set(term.ev.id, {
+          const cur = eligScores.get(term.ev.id);
+          eligScores.set(term.ev.id, {
             score: Math.max(cur.score, src.score * 0.9),
             strongAnchor: cur.strongAnchor || src.strongAnchor,
             specificHits: Math.max(cur.specificHits, src.specificHits),
@@ -472,72 +366,62 @@ function solve(input: CaseInput): string[] {
     }
   }
 
-  // Suppress incidental content-only hits when a token is the primary canonical anchor of an in-domain ineligible event
-  const candidates: Array<{ id: string; score: number; strongAnchor: boolean; specificHits: number }> = [];
-  for (const it of indexed) {
+  const candidates = [];
+  for (let i = 0; i < nEvents; i++) {
+    const it = indexed[i];
     if (!it.eligible) continue;
-    const det = eligibleScores.get(it.ev.id)!;
+    const det = eligScores.get(it.ev.id);
     if (det.specificHits === 0 || det.score < 1.0) continue;
-
-    // If this eligible event has NO strongAnchor of its own, check if an in-domain ineligible event clearly dominates
-    if (!det.strongAnchor && bestIneligDomainScore > det.score * 1.35) {
-      continue;
-    }
-    candidates.push({ id: it.ev.id, ...det });
+    if (!det.strongAnchor && bestIneligDomainScore > det.score * 1.35) continue;
+    candidates.push({ id: it.ev.id, seq: it.ev.sequence, score: det.score, strongAnchor: det.strongAnchor });
   }
-
   if (candidates.length === 0) return [];
 
-  candidates.sort((a, b) => {
-    if (b.score !== a.score) return b.score - a.score;
-    const sa = byId.get(a.id)!.sequence;
-    const sb = byId.get(b.id)!.sequence;
-    if (sa !== sb) return sa - sb;
-    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-  });
+  candidates.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.seq !== b.seq ? a.seq - b.seq : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
-  // Relation expansion: pull in eligible participants of top strong matches
-  const selectedIds: string[] = [];
-  const selectedSet = new Set<string>();
-  const addId = (id: string) => {
-    if (selectedSet.has(id) || selectedIds.length >= topK) return;
-    selectedSet.add(id);
-    selectedIds.push(id);
+  const relEvents = indexed.filter((x) => x.eligible && x.hasParts);
+  const selected = [];
+  const seenOut = new Set();
+  const addId = (id) => {
+    if (seenOut.has(id) || selected.length >= topK) return;
+    seenOut.add(id);
+    selected.push(id);
   };
 
-  for (const c of candidates) {
+  for (let i = 0; i < candidates.length && selected.length < topK; i++) {
+    const c = candidates[i];
     addId(c.id);
-    const ev = byId.get(c.id)!;
-    const parts = ev.attributes?.participants ?? [];
-    for (const pid of parts) {
-      const pIdx = idxById.get(pid);
-      if (pIdx && pIdx.eligible) addId(pid);
+    const parts = byId.get(c.id).attributes?.participants;
+    if (parts) {
+      for (let j = 0; j < parts.length; j++) {
+        const p = idxById.get(parts[j]);
+        if (p && p.eligible) addId(parts[j]);
+      }
     }
-    // Also check reverse participants (relation events referencing this event)
-    if (c.strongAnchor) {
-      for (const other of indexed) {
-        if (other.eligible && (other.ev.attributes?.participants ?? []).includes(c.id)) {
-          addId(other.ev.id);
-        }
+    if (c.strongAnchor && relEvents.length > 0) {
+      for (let j = 0; j < relEvents.length; j++) {
+        if (relEvents[j].ev.attributes.participants.includes(c.id)) addId(relEvents[j].ev.id);
       }
     }
   }
-
-  return selectedIds;
+  return selected;
 }
 
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-
-const files = readdirSync(INPUT_DIR).filter((f) => f.endsWith('.in'));
-if (files.length === 0) {
-  throw new Error(`No .in file found in ${INPUT_DIR}`);
-}
-mkdirSync(OUTPUT_DIR, { recursive: true });
-for (const file of files) {
-  const id = basename(file, '.in');
-  const raw = readFileSync(join(INPUT_DIR, file), 'utf8');
-  const input = JSON.parse(raw) as CaseInput;
-  const result = solve(input);
-  writeFileSync(join(OUTPUT_DIR, `${id}.out`), JSON.stringify(result), 'utf8');
+const files = fs.readdirSync(INPUT_DIR);
+for (let i = 0; i < files.length; i++) {
+  const f = files[i];
+  if (!f.endsWith('.in')) continue;
+  const input = JSON.parse(fs.readFileSync(INPUT_DIR + '/' + f, 'utf8'));
+  const out = JSON.stringify(solve(input));
+  const outPath = OUTPUT_DIR + '/' + f.slice(0, -3) + '.out';
+  try {
+    fs.writeFileSync(outPath, out, 'utf8');
+  } catch (e) {
+    if (e && e.code === 'ENOENT') {
+      fs.mkdirSync(OUTPUT_DIR, { recursive: true });
+      fs.writeFileSync(outPath, out, 'utf8');
+    } else throw e;
+  }
 }
